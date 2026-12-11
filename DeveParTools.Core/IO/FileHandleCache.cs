@@ -11,9 +11,30 @@ namespace DeveParTools.Core.IO;
 public sealed class FileHandleCache : IDisposable
 {
     private readonly ConcurrentDictionary<string, SafeFileHandle> _handles = new(StringComparer.Ordinal);
+    private readonly Lock _opening = new();
 
-    public SafeFileHandle Get(string path) => _handles.GetOrAdd(path, static p =>
-        File.OpenHandle(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess));
+    /// <summary>The open handle for <paramref name="path"/>; the first call opens it.</summary>
+    /// <remarks>Opening happens under a lock: with a plain GetOrAdd, threads that ask at the same time can each open the
+    /// file, and the handles that lose stay open (keeping the file locked) until they are garbage collected. A failed
+    /// open is not remembered: the next call tries again.</remarks>
+    public SafeFileHandle Get(string path)
+    {
+        if (_handles.TryGetValue(path, out var handle))
+        {
+            return handle;
+        }
+
+        lock (_opening)
+        {
+            if (!_handles.TryGetValue(path, out handle))
+            {
+                handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+                _handles[path] = handle;
+            }
+
+            return handle;
+        }
+    }
 
     /// <summary>
     /// Reads as many bytes as available at <paramref name="offset"/> into <paramref name="destination"/> and

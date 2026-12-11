@@ -24,6 +24,43 @@ public sealed class FileHandleCacheTests
     }
 
     [TestMethod]
+    public void Get_FromManyThreadsAtOnce_OpensEachFileOnce()
+    {
+        // Threads that ask for a file at the same moment get one handle, and after Dispose nothing keeps the file open
+        // (an extra handle would keep it locked until it was garbage collected).
+        for (int round = 0; round < 20; round++)
+        {
+            var path = WriteFile($"race{round}.bin", [1, 2, 3]);
+            var handles = new System.Collections.Concurrent.ConcurrentBag<Microsoft.Win32.SafeHandles.SafeFileHandle>();
+            using (var cache = new FileHandleCache())
+            using (var start = new Barrier(16))
+            {
+                // Own threads, not the thread pool: 16 pool threads waiting for each other make the pool add threads slowly.
+                var threads = Enumerable.Range(0, 16).Select(_ => new Thread(() =>
+                {
+                    start.SignalAndWait();
+                    handles.Add(cache.Get(path));
+                })).ToList();
+                threads.ForEach(t => t.Start());
+                threads.ForEach(t => t.Join());
+            }
+
+            Assert.AreEqual(1, handles.Distinct().Count(), $"round {round}");
+            using var exclusive = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        }
+    }
+
+    [TestMethod]
+    public void Get_AfterAFailedOpen_TriesAgain()
+    {
+        var path = Path.Combine(_dir, "later.bin");
+        using var cache = new FileHandleCache();
+        Assert.ThrowsExactly<FileNotFoundException>(() => cache.Get(path));
+        File.WriteAllBytes(path, [7]);
+        Assert.AreEqual(1, cache.ReadPadded(path, 0, new byte[1]));
+    }
+
+    [TestMethod]
     public void ReadPadded_ZeroFillsPastTheEnd()
     {
         var path = WriteFile("data.bin", [1, 2, 3, 4, 5]);
